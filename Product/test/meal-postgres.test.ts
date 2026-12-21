@@ -1,0 +1,397 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,dirname} from 'node:path';
+import {Readable} from 'node:stream';
+import {databaseClient,migrateDatabase,PostgresStore} from '../src/postgres.ts';
+import {adminClient,postgresBin} from '../src/local-database.ts';
+import {ParticipantRoles} from '../src/participants.ts';
+import {MealRuntime} from '../src/meal-runtime.ts';
+import {MealWorkspace,stateOf,memberOf,profileOf,commitMeal,sourceFrom,recordsOf} from '../src/meal-domain.ts';
+import {MealDelivery} from '../src/meal-delivery.ts';
+import {VoiceReply} from '../src/voice-reply.ts';
+import {AzureReply} from '../src/ai-reply.ts';
+import {TrialHouseholds} from '../src/trial-households.ts';
+import {createCloudBackup,verifyCloudBackup} from '../src/cloud-backup.ts';
+import type {BackupArchive,CloudBackupManifest} from '../src/cloud-backup.ts';
+import {createHash} from 'node:crypto';
+import {MealSources,stageSource,sourceContext} from '../src/meal-sources.ts';
+import {MealResearch} from '../src/meal-research.ts';
+import {execFileSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
+import {saveMedia,VoiceError} from '../src/media.ts';
+import {coordinationContext,coordinationReceipt} from '../src/meal-coordination.ts';
+import type {TestContext} from 'node:test';
+import type {AgentRequest,AgentResult} from '../src/agent-model.ts';
+import {HouseholdRouting} from '../src/household-routing.ts';
+import {applyOwnerMaintenance} from '../src/owner-maintenance.ts';
+import {windowFor,mealProgress} from '../src/household-context.ts';
+import {deferredTurns,deferredRequests} from '../src/household-continuation.ts';
+import {flowHeld} from '../src/meal-flow-control.ts';
+import type {MealSession,Meal} from '../src/meal-domain.ts';
+import {libraryRecipes} from '../src/recipe-library-data.ts';
+import {libraryMethod} from '../src/recipe-library.ts';
+import {flowBasis} from '../src/owner-meal-flow.ts';
+const enabled={skip:!process.env.PIMI_MEAL_TEST_DB};
+test('owner conversation holds survive PostgreSQL restart and backup restore, reject forged sources and resume on an order report',enabled,async t=>{
+  const f=await coordinationFixture(t),home='home:initial',azure={enabled:true,apiKey:'fixture',endpoint:'https://unit-test.openai.azure.com/openai/v1/',deployment:'fixture'};
+  const reply=(text:string)=>({role:'owner',action:'reply',mealId:null,text,choices:[],evidence:''});
+  const turn=(extra:any)=>({scope:'meal',intent:'plan',task:{id:null,date:null,occasion:null},answerTo:null,answerSource:null,supersedes:[],nextStep:null,observations:[],permissions:[],research:null,messages:[],...extra});
+  const result=(value:any)=>({status:'completed' as const,text:JSON.stringify(value),output:[],durationMs:1});
+  const approved={approved:true,factsApproved:true,actionsApproved:true,messagesApproved:true,sharingApproved:false,issues:[],nextStep:null,factRepairs:[],cookHandoffs:[],clarification:null,currentReply:null,recoveryReply:null,rewrites:[]};
+  let proposal:any;const model=async(_c:any,r:any)=>result(r.text?.format?.name==='household_review'?approved:proposal);
+  const runtime=new MealRuntime(f.store,f.roles,()=>azure,f.voice,{householdLed:true,model});runtime.debounceMs=0;f.delivery.sessionOnly=true;f.delivery.reviewSpeech=async()=>false;
+  const input=await f.receive('Dinner today: soup, complete list is lentils 200 g; lentils are missing.','owner'),day=new Date(f.roles.now()).toISOString().slice(0,10);
+  proposal=turn({intent:'ingredients',task:{id:null,date:day,occasion:'dinner'},observations:[{type:'set_menu',mealId:null,names:['Soup'],evidence:input.key},{type:'ingredient_list',mealId:null,items:[{name:'lentils',quantity:'200 g'}],complete:true,evidence:input.key},{type:'readiness',mealId:`meal:${day}:dinner`,state:'missing',shortages:['lentils'],evidence:input.key}],messages:[reply('Ingredients are noted. Which recipe source should we use?')]});
+  await runtime.handle(input);await f.delivery.drain();let state=stateOf(f.store,home);const task=recordsOf(state,'session').at(-1)!,mealId=task.mealIds[0];
+  const pause=await f.receive('Let me order first, then we can return to the recipe.','owner'),heldReply='Of course—place the order first. We can return to the recipe after your update.';
+  proposal=turn({task:{id:task.id,date:null,occasion:null},nextStep:'procurement',observations:[{type:'flow_control',action:'pause',step:'recipe',resumeWhen:'order_reported',note:'Order first, recipe afterward',evidence:pause.key}],messages:[reply(heldReply)]});
+  await runtime.handle(pause);await f.delivery.drain();state=stateOf(f.store,home);const held=state.records[task.id] as MealSession;
+  assert.equal(flowHeld(held),true);assert.equal(held.flowControls![0].source,pause.key);assert.equal((state.records[mealId] as Meal).procurement,'needed');assert.equal(f.sends.at(-1)!.value,heldReply);
+  const cook=await f.receive('Synthetic cook source');await f.store.append({kind:'reply_complete',key:cook.key});
+  await assert.rejects(f.store.append({kind:'meal_commit',key:'forged-flow-source',householdId:home,expectedRevision:state.revision,revision:state.revision+1,records:[{...held,version:held.version+1,sources:[...held.sources,cook.key],flowControls:[{...held.flowControls![0],source:cook.key}]}],consumedKeys:[]}));
+  assert.equal(stateOf(f.store,home).revision,state.revision);
+  await f.store.close();const reopened=await PostgresStore.open(f.connection);f.stores.push(reopened);assert.deepEqual(stateOf(reopened,home),state);await reopened.close();
+  const admin=adminClient();await admin.connect();const name=`kitchen_restore_${randomUUID().replaceAll('-','')}`;await admin.query(`CREATE DATABASE ${name} OWNER kitchen_app`);t.after(async()=>{await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);await admin.end();});
+  const target=new URL(f.connection);target.pathname=`/${name}`;const archive=memoryArchive(),manifest=await createCloudBackup(f.connection,dirname(postgresBin('pg_dump')),archive);await verifyCloudBackup(`${manifest.database.object}.json`,target.toString(),dirname(postgresBin('pg_restore')),archive);
+  const restored=await PostgresStore.open(target.toString());f.stores.push(restored);assert.deepEqual(stateOf(restored,home),state);
+  const roles=new ParticipantRoles(restored,()=>f.config,()=>f.roles.now()),raw={id:'wamid.flow-after-restore',from:'10000000001',type:'text',text:{body:'The lentils order is placed.'},timestamp:String(roles.now()/1000)};
+  const order=await restored.append({kind:'message_received',key:`10001:${raw.id}`,phoneNumberId:'10001',message:raw,...roles.stamp(raw)});
+  proposal=turn({task:{id:task.id,date:null,occasion:null},nextStep:'recipe_source',observations:[{type:'procurement',mealId,state:'ordered',evidence:order.key}],messages:[reply('Order noted. Will you provide the recipe, or should I ask the cook?')]});
+  let context:any;const resumed=new MealRuntime(restored,roles,()=>azure,f.voice,{householdLed:true,model:async(c,r)=>{if(r.text?.format?.name==='household_turn')context=JSON.parse(String(r.input[0].content));return model(c,r);}});resumed.debounceMs=0;
+  await resumed.handle(order);const delivery=new MealDelivery(restored,roles,f.voice,f.delivery.adapters);delivery.sessionOnly=true;delivery.reviewSpeech=async()=>false;await delivery.drain();
+  assert.equal(context.tasks.find((s:any)=>s.id===task.id).flowControls[0].resumeWhen,'order_reported');state=stateOf(restored,home);assert.equal(flowHeld(state.records[task.id] as MealSession),false);assert.equal((state.records[mealId] as Meal).procurement,'ordered');assert.equal((state.records[mealId] as Meal).readiness,'missing');
+  const sends=f.sends.length;await delivery.drain();assert.equal(f.sends.length,sends);assert.deepEqual(restored.events.filter(e=>e.kind==='meal_turn_failure').map(e=>e.reason),[]);
+});
+// The former multi-dish/saved-recipe scenario is preserved in Git at 3f8754f.
+// PR #6 replaces that path; verify each supported native flow across real storage.
+test('three-option recipe flow resumes from PostgreSQL restart and backup restore',enabled,async t=>{
+  for(const source of ['cook','owner','library'] as const)await t.test(source,async t=>{
+    const f=await coordinationFixture(t),home='home:initial',azure={enabled:true,apiKey:'fixture',endpoint:'https://unit-test.openai.azure.com/openai/v1/',deployment:'fixture'};
+    const opened=await f.receive('Synthetic cook greeting');await f.store.append({kind:'reply_complete',key:opened.key});
+    const setup=await f.receive('Keep existing recipe and meals','owner'),before=stateOf(f.store,home),ws=new MealWorkspace(before,sourceFrom(setup,'Keep existing recipe and meals'));
+    const existing=ws.apply({type:'dish',id:null,name:'Saved porridge',aliases:[],occasions:['breakfast'],ingredients:[{name:'oats',quantity:'200 g'}],method:'Simmer oats.',references:[],yield:2,active:true,complete:true});
+    for(const b of f.roles.bindings())ws.put({...memberOf(ws.state,b.bindingKey)!,audioLanguage:null});
+    await commitMeal(f.store,before,[...ws.changed.values()],'native-flow-fixture');await f.store.append({kind:'reply_complete',key:setup.key});
+    const original=structuredClone(stateOf(f.store,home).records[existing.id]),oldMeals=f.meals.map(id=>structuredClone(stateOf(f.store,home).records[id]));
+    const message=(role:string,action:string,text:string,evidence='')=>({role,action,text,evidence,mealId:null,choices:[]});
+    const turn=(extra:any)=>({scope:'meal',intent:'answer',task:{id:null,date:null,occasion:null},answerTo:null,answerSource:null,supersedes:[],observations:[],permissions:[],research:null,messages:[],...extra});
+    const result=(value:any)=>({status:'completed' as const,output:[],durationMs:1,text:JSON.stringify(value)});
+    const approved={approved:true,factsApproved:true,actionsApproved:true,messagesApproved:true,sharingApproved:false,issues:[],clarification:null,currentReply:null,recoveryReply:null,rewrites:[]};
+    let store=f.store,roles=f.roles,proposal:any,calls=0,serial=0;
+    const runtimeFor=()=>{const r=new MealRuntime(store,roles,()=>azure,f.voice,{householdLed:true,model:async(_c,r)=>{calls++;return result(r.text?.format?.name==='household_review'?approved:proposal);}});r.debounceMs=0;return r;};
+    const deliveryFor=()=>{const d=new MealDelivery(store,roles,f.voice,f.delivery.adapters);d.sessionOnly=true;d.reviewSpeech=async()=>false;return d;};
+    let runtime=runtimeFor(),delivery=deliveryFor();
+    const receive=async(text:string,role='owner',extra:any={})=>{const m={id:`wamid.native-flow-${++serial}`,from:role==='owner'?'10000000001':'10000000002',type:'text',text:{body:text},timestamp:String(roles.now()/1000),...extra};return store.append({kind:'message_received',key:`10001:${m.id}`,phoneNumberId:'10001',message:m,...roles.stamp(m)});};
+    const handle=async(event:any)=>{await runtime.handle(event);await delivery.drain();};
+    const state=()=>stateOf(store,home),cookSends=()=>f.sends.filter(s=>s.to==='10000000002');
+    const dish=source==='library'?'Paneer Butter Masala':source==='owner'?'Rice':'Dal',day=new Date(roles.now()).toISOString().slice(0,10);
+    const menu=await receive(`${dish} for dinner today.`);
+    proposal=turn({intent:'plan',task:{id:null,date:day,occasion:'dinner'},observations:[{type:'set_menu',mealId:null,names:[dish],evidence:menu.key}],messages:[message('owner','reply',`${dish} saved.`)]});
+    await handle(menu);const task=recordsOf(state(),'session').at(-1)!,mealId=task.mealIds[0],menuCalls=calls;
+    const tap=async(value:string)=>{const out=recordsOf(state(),'outgoing').findLast(o=>o.role==='owner'&&(o as any).sessionId===task.id&&o.choices.some(c=>c.value===value))!;assert.ok(out);const choice=out.choices.find(c=>c.value===value)!;
+      const sent=store.events.find(e=>e.kind==='coordination_send_result'&&e.key===`${out.id}:text`&&e.status==='accepted')!;assert.ok(sent);
+      const event=await receive('','owner',{type:'interactive',context:{id:sent.messageId},interactive:{button_reply:{id:choice.id,title:choice.label}}});await handle(event);return event;};
+    const initial=recordsOf(state(),'outgoing').findLast(o=>o.role==='owner')!;
+    assert.deepEqual(initial.choices.map(c=>c.value),['rflow:cook','rflow:owner','rflow:library']);
+    await tap(`rflow:${source}`);
+    const steps='Rinse the rice. Simmer it until tender.';
+    if(source==='owner')await handle(await receive(steps));
+    let saved=state(),pending=saved.records[task.id] as MealSession;
+    assert.equal(pending.recipeFlow?.source,source);assert.equal(pending.recipeFlow?.sentAt,null);assert.equal(cookSends().length,0);
+    if(source==='owner'){assert.equal(pending.recipeFlow?.steps,null);assert.equal(pending.recipeFlow?.draft?.text,steps);
+      await assert.rejects(store.append({kind:'meal_commit',key:'forged-native-draft',householdId:home,expectedRevision:saved.revision,revision:saved.revision+1,records:[{...pending,version:pending.version+1,recipeFlow:{...pending.recipeFlow,draft:{text:steps,source:'not-a-household-source'}}}],consumedKeys:[]}));
+      assert.equal(state().revision,saved.revision);}
+    if(source==='library')assert.equal(pending.recipeFlow?.steps,libraryMethod(libraryRecipes.find(r=>r.name===dish)!));
+    assert.equal(calls,menuCalls,'native recipe choices and drafts make no AI calls');
+    // Resume an unfinished flow, including the owner's unconfirmed draft and button receipts.
+    const resumeBasis=flowBasis(saved,pending);
+    await store.close();store=await PostgresStore.open(f.connection);f.stores.push(store);assert.deepEqual(state(),saved);
+    assert.equal(flowBasis(state(),state().records[task.id] as MealSession),resumeBasis,'PostgreSQL JSONB key ordering must not invalidate an unchanged recipe-flow button');
+    const admin=adminClient();await admin.connect();const name=`kitchen_restore_${randomUUID().replaceAll('-','')}`;await admin.query(`CREATE DATABASE ${name} OWNER kitchen_app`);t.after(async()=>{await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);await admin.end();});
+    const target=new URL(f.connection);target.pathname=`/${name}`;const archive=memoryArchive(),manifest=await createCloudBackup(f.connection,dirname(postgresBin('pg_dump')),archive);await verifyCloudBackup(`${manifest.database.object}.json`,target.toString(),dirname(postgresBin('pg_restore')),archive);
+    store=await PostgresStore.open(target.toString());f.stores.push(store);roles=new ParticipantRoles(store,()=>f.config,()=>f.roles.now());runtime=runtimeFor();delivery=deliveryFor();assert.deepEqual(state(),saved);
+    const sentBeforeRestore=f.sends.length;await delivery.drain();assert.equal(f.sends.length,sentBeforeRestore,'restore must not replay delivered questions');
+    if(source==='owner'){await tap('rflow:use');assert.equal((state().records[task.id] as MealSession).recipeFlow?.steps,steps);await handle(await receive('Rice 200 g, salt 1 tsp'));await tap('rflow:use');}
+    if(source!=='cook'){await tap('rflow:missing');assert.equal((state().records[task.id] as MealSession).recipeFlow?.stock,'missing');assert.equal(cookSends().length,0);await tap('rflow:ready');}
+    const send=await tap('rflow:send');assert.equal(cookSends().length,1);const text=cookSends()[0].value;
+    if(source==='cook')assert.match(text,/Dal.*apni recipe/);
+    else{const final=(state().records[task.id] as MealSession).recipeFlow!;assert.ok(text.includes(final.steps!));assert.ok(!text.includes(final.ingredients!));}
+    const sentTask=state().records[task.id] as MealSession;assert.ok(sentTask.recipeFlow?.sentAt);assert.ok(sentTask.recipeFlow?.cookMessageId);assert.equal(calls,menuCalls,'resumed native flow makes no AI calls');
+    await handle(send);assert.equal(cookSends().length,1,'repeated input cannot send twice');
+    const done=await receive('Dinner is ready.','cook');proposal=turn({intent:'completion',task:{id:task.id,date:null,occasion:null},observations:[{type:'cooking',mealId,state:'ready',evidence:done.key}],messages:[message('owner','report_completion','Dinner is ready.',done.key),message('cook','reply','Shukriya.')]});
+    await handle(done);saved=state();assert.equal((saved.records[mealId] as Meal).cooking,'ready');assert.equal(mealProgress(store,saved,saved.records[task.id] as MealSession).next,'complete');
+    assert.deepEqual(saved.records[existing.id],original);assert.deepEqual(f.meals.map(id=>saved.records[id]),oldMeals);assert.deepEqual(store.events.filter(e=>e.kind==='meal_turn_failure').map(e=>e.reason),[]);
+    const sendCount=f.sends.length;await store.close();store=await PostgresStore.open(target.toString());f.stores.push(store);assert.deepEqual(state(),saved);roles=new ParticipantRoles(store,()=>f.config,()=>f.roles.now());delivery=deliveryFor();await delivery.drain();assert.equal(f.sends.length,sendCount);
+  });
+});
+test('bidirectional answers and queued continuations survive PostgreSQL restart and restore without repeating sends',enabled,async t=>{
+  const f=await coordinationFixture(t),home='home:initial',azure={enabled:true,apiKey:'fixture',endpoint:'https://unit-test.openai.azure.com/openai/v1/',deployment:'fixture'};
+  const reply=(role:string,action:string,text:string,evidence='')=>({role,action,text,evidence,mealId:null,choices:[]});
+  const turn=(extra:any)=>({scope:'meal',intent:'answer',task:{id:null,date:null,occasion:null},answerTo:null,answerSource:null,supersedes:[],observations:[],permissions:[],research:null,messages:[],...extra});
+  const result=(value:any)=>({status:'completed' as const,output:[],durationMs:1,text:JSON.stringify(value)});
+  const approved={approved:true,factsApproved:true,actionsApproved:true,messagesApproved:true,sharingApproved:false,issues:[],clarification:null,currentReply:null,recoveryReply:null,rewrites:[]};
+  let failReview=false,proposal:any;const runtime=new MealRuntime(f.store,f.roles,()=>azure,f.voice,{householdLed:true,model:async(_c,r)=>r.text?.format?.name==='household_review'?(failReview?{status:'unknown',text:'',output:[],durationMs:1}:result(approved)):result(proposal)});runtime.debounceMs=0;
+  const question=await f.receive('Which substitute should I use?','cook');proposal=turn({messages:[reply('owner','ask_owner_menu','The cook needs a substitute decision.',question.key),reply('cook','reply','Owner se poochh rahi hoon.')]});
+  await runtime.handle(question);f.delivery.sessionOnly=true;f.delivery.reviewSpeech=async()=>false;await f.delivery.drain();const q=recordsOf(stateOf(f.store,home),'question')[0];assert.equal(q.requesterRole,'cook');
+  const owner=await f.receive('Use the alternative','owner');proposal=turn({answerTo:q.id,answerSource:owner.key,messages:[reply('cook','return_answer','Alternative use kar lijiye.',owner.key),reply('owner','reply','I’m passing your decision on.')]});failReview=true;
+  await runtime.handle(owner);await f.delivery.drain();const job=deferredTurns(f.store)[0];assert.equal(job.status,'queued');assert.equal((stateOf(f.store,home).records[q.id] as any).status,'waiting');
+  const revision=stateOf(f.store,home).revision;await assert.rejects(f.store.append({kind:'meal_commit',key:'bad-deferred-source',householdId:home,expectedRevision:revision,revision:revision+1,records:[],consumedKeys:[owner.key],deferred:{...job,id:'continuation:000000000000000000000000',binding:f.roles.active('cook')!.bindingKey}}));assert.equal(stateOf(f.store,home).revision,revision);
+  await f.store.close();const reopened=await PostgresStore.open(f.connection);f.stores.push(reopened);const roles=new ParticipantRoles(reopened,()=>f.config,()=>f.roles.now());let calls=0;
+  const resumed=new MealRuntime(reopened,roles,()=>azure,f.voice,{householdLed:true,model:async(_c,r)=>{calls++;assert.equal(r.text?.format?.name,'household_review');assert.equal(r.maxHttpAttempts,1);return result(approved);}});
+  await resumed.tick();assert.equal(calls,1);assert.equal(deferredRequests(reopened,job.id),1);assert.equal(deferredTurns(reopened)[0].status,'completed');
+  const delivery=new MealDelivery(reopened,roles,f.voice,f.delivery.adapters);delivery.sessionOnly=true;delivery.reviewSpeech=async()=>false;await delivery.drain();assert.ok(f.sends.some(s=>s.to==='10000000002'&&s.value==='Alternative use kar lijiye.'));
+  const saved=stateOf(reopened,home),count=f.sends.length;assert.equal((saved.records[q.id] as any).status,'answered');
+  const admin=adminClient();await admin.connect();const name=`kitchen_restore_${randomUUID().replaceAll('-','')}`;await admin.query(`CREATE DATABASE ${name} OWNER kitchen_app`);t.after(async()=>{await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);await admin.end();});
+  const target=new URL(f.connection);target.pathname=`/${name}`;const archive=memoryArchive(),manifest=await createCloudBackup(f.connection,dirname(postgresBin('pg_dump')),archive);await verifyCloudBackup(`${manifest.database.object}.json`,target.toString(),dirname(postgresBin('pg_restore')),archive);
+  const restored=await PostgresStore.open(target.toString());f.stores.push(restored);assert.deepEqual(stateOf(restored,home),saved);assert.equal(deferredTurns(restored)[0].status,'completed');assert.equal(deferredRequests(restored,job.id),1);
+  const restoredDelivery=new MealDelivery(restored,new ParticipantRoles(restored,()=>f.config,()=>f.roles.now()),f.voice,f.delivery.adapters);restoredDelivery.sessionOnly=true;restoredDelivery.reviewSpeech=async()=>false;await restoredDelivery.drain();assert.equal(f.sends.length,count);
+});
+test('follow-up answer and contextual recovery preserve question and familiarity through PostgreSQL restart and restore',enabled,async t=>{
+  const f=await coordinationFixture(t),home='home:initial',azure={enabled:true,apiKey:'fixture',endpoint:'https://unit-test.openai.azure.com/openai/v1/',deployment:'fixture'};
+  const opened=await f.receive('Synthetic cook greeting','cook');await f.store.append({kind:'reply_complete',key:opened.key});
+  const plan=await f.receive('Synthetic recipe task','owner');await f.store.append({kind:'reply_complete',key:plan.key});
+  const before=stateOf(f.store,home),ws=new MealWorkspace(before,sourceFrom(plan,'Synthetic recipe task'));
+  const task=ws.put({id:'session:pgKnowledge',kind:'session',version:0,source:'',updatedAt:'',date:new Date().toISOString().slice(0,10),occasion:'breakfast',status:'open',ownerBinding:f.roles.active('owner')!.bindingKey,cookBinding:f.roles.active('cook')!.bindingKey,mealIds:[f.meals[0]],sources:[plan.key!],permissions:[],recipeKnown:null,recipeFinalized:true,methodFinalized:false} as const);await commitMeal(f.store,before,[...ws.changed.values()],'knowledge-fixture');
+  const message=(role:string,action:string,text:string,evidence:string,choices:any[]=[])=>({role,action,mealId:null,text,evidence,choices});
+  const turn=(extra:any)=>({scope:'meal',intent:'answer',task:{id:task.id,date:null,occasion:null},answerTo:null,answerSource:null,supersedes:[],observations:[],permissions:[],research:null,messages:[],...extra});
+  const response=(value:any)=>({status:'completed' as const,output:[],durationMs:1,text:JSON.stringify(value)});
+  const review={approved:true,factsApproved:true,actionsApproved:true,messagesApproved:true,sharingApproved:false,issues:[],clarification:null,currentReply:null,recoveryReply:null,rewrites:[]};
+  let proposal=turn({messages:[message('owner','reply','I will ask.','Ask if the cook knows the recipe'),message('cook','ask_cook','Kya aapko yeh recipe aati hai?','Ask if the cook knows the recipe')]});
+  const model=async(_c:any,r:any)=>r.text?.format?.name==='household_review'?response(review):response(proposal);
+  const runtime=new MealRuntime(f.store,f.roles,()=>azure,f.voice,{householdLed:true,model});runtime.debounceMs=0;f.delivery.sessionOnly=true;f.delivery.reviewSpeech=async()=>false;
+  await runtime.handle(await f.receive('Ask if the cook knows the recipe','owner'));await f.delivery.drain();
+  const q=recordsOf(stateOf(f.store,home),'question')[0];assert.ok(q);
+  proposal=turn({intent:'clarify',messages:[message('cook','reply','Kya aap banana jaanti hain?','', [{label:'Haan',value:'yes'},{label:'Nahi',value:'no'}])]});
+  await runtime.handle(await f.receive('Please clarify','cook'));await f.delivery.drain();
+  const follow=recordsOf(stateOf(f.store,home),'outgoing').findLast(o=>o.role==='cook'&&o.choices.length)!;
+  const sent=f.store.events.find(e=>e.kind==='coordination_send_result'&&e.key===`${follow.id}:text`)!;assert.equal(sent.status,'accepted');
+  await f.store.close();const reopened=await PostgresStore.open(f.connection);f.stores.push(reopened);const roles=new ParticipantRoles(reopened,()=>f.config,()=>f.roles.now()+3*60*60*1000);
+  const raw={id:'wamid.pg-followup',from:'10000000002',type:'interactive',timestamp:String(roles.now()/1000),context:{id:sent.messageId},interactive:{button_reply:{id:follow.choices[0].id,title:'Haan'}}};
+  const click=await reopened.append({kind:'message_received',key:'10001:wamid.pg-followup',phoneNumberId:'10001',message:raw,...roles.stamp(raw)});
+  proposal=turn({answerTo:q.id,answerSource:click.key,observations:[{type:'recipe_familiarity',taskId:task.id,knows:true,evidence:click.key}],messages:[message('owner','return_answer','The cook knows this recipe.',click.key!),message('cook','reply','Theek hai.','')]});
+  let context:any;const resumed=new MealRuntime(reopened,roles,()=>azure,f.voice,{householdLed:true,model:async(c,r)=>{if(r.text?.format?.name!=='household_review')context=JSON.parse(String(r.input[0].content));return model(c,r);}});resumed.debounceMs=0;
+  await resumed.handle(click);assert.deepEqual(reopened.events.filter(e=>e.kind==='meal_turn_failure').map(e=>e.reason),[]);assert.equal(context.replyContext.text,follow.text);
+  let saved=stateOf(reopened,home);const knowledge=saved.records[task.id] as any;assert.equal(knowledge.recipeKnown,true);assert.equal(knowledge.recipeKnowledgeSource,click.key);assert.equal((saved.records[q.id] as any).answerSource,click.key);assert.equal((saved.records[q.id] as any).status,'answered');
+  await assert.rejects(reopened.append({kind:'meal_commit',key:'forged-knowledge',householdId:home,expectedRevision:saved.revision,revision:saved.revision+1,records:[{...knowledge,version:knowledge.version+1,recipeKnowledgeSource:plan.key}],consumedKeys:[]}));assert.equal(stateOf(reopened,home).revision,saved.revision);
+  const delivery=new MealDelivery(reopened,roles,f.voice,f.delivery.adapters);delivery.sessionOnly=true;delivery.reviewSpeech=async()=>false;await delivery.drain();
+  const ownerReturns=f.sends.filter(s=>s.to==='10000000001').length;
+  const repeatRaw={id:'wamid.pg-confirm-again',from:'10000000002',type:'text',timestamp:String(roles.now()/1000),text:{body:'I already told you I know the recipe'}};
+  const repeat=await reopened.append({kind:'message_received',key:'10001:wamid.pg-confirm-again',phoneNumberId:'10001',message:repeatRaw,...roles.stamp(repeatRaw)});
+  let recoveryCalls=0;
+  const recoveryRuntime=new MealRuntime(reopened,roles,()=>azure,f.voice,{householdLed:true,model:async(_c,r)=>{
+    if(r.text?.format?.name==='household_review')return response({...review,approved:false,messagesApproved:false,currentReply:'Ordinary proposal depends on another send.'});
+    const packet=JSON.parse(String(r.input[0].content));assert.equal(packet.pendingQuestions.length,0);assert.equal(packet.questionOutcomes.find((v:any)=>v.id===q.id).status,'answered');
+    if(r.text?.format?.name==='household_recovery'){recoveryCalls++;assert.ok(packet.actualOutcome.retainedFacts.some((v:any)=>v.recipeKnown===true));return response({reply:'Haan, aapki baat note kar li hai.'});}
+    return response(turn({observations:[{type:'recipe_familiarity',taskId:task.id,knows:true,evidence:repeat.key}],messages:[message('cook','reply','Candidate','')]}));
+  }});recoveryRuntime.debounceMs=0;await recoveryRuntime.handle(repeat);await delivery.drain();
+  assert.equal(recoveryCalls,1);assert.equal(f.sends.filter(s=>s.to==='10000000001').length,ownerReturns);assert.equal(f.sends.at(-1)!.value,'Haan, aapki baat note kar li hai.');
+  saved=stateOf(reopened,home);assert.equal((saved.records[task.id] as any).recipeKnowledgeSource,repeat.key);assert.equal((saved.records[q.id] as any).status,'answered');
+  const count=f.sends.length;await recoveryRuntime.handle(repeat);await delivery.drain();assert.equal(f.sends.length,count);assert.equal(recoveryCalls,1);
+  const admin=adminClient();await admin.connect();const name=`kitchen_restore_${randomUUID().replaceAll('-','')}`;await admin.query(`CREATE DATABASE ${name} OWNER kitchen_app`);t.after(async()=>{await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);await admin.end();});
+  const target=new URL(f.connection);target.pathname=`/${name}`;const archive=memoryArchive(),manifest=await createCloudBackup(f.connection,dirname(postgresBin('pg_dump')),archive);await verifyCloudBackup(`${manifest.database.object}.json`,target.toString(),dirname(postgresBin('pg_restore')),archive);
+  const restored=await PostgresStore.open(target.toString());f.stores.push(restored);assert.deepEqual(stateOf(restored,home),saved);
+  const restoredRoles=new ParticipantRoles(restored,()=>f.config,()=>roles.now()),restoredDelivery=new MealDelivery(restored,restoredRoles,f.voice,f.delivery.adapters);restoredDelivery.sessionOnly=true;restoredDelivery.reviewSpeech=async()=>false;await restoredDelivery.drain();assert.equal(f.sends.length,count);
+});
+test('production cook question and timed context survive PostgreSQL restart and preserve answer attribution',enabled,async t=>{
+  const f=await coordinationFixture(t),azure={enabled:true,apiKey:'fixture',endpoint:'https://unit-test.openai.azure.com/openai/v1/',deployment:'fixture'};
+  const opened=await f.receive('Synthetic cook greeting','cook');await f.store.append({kind:'reply_complete',key:opened.key});
+  const msg=(role:string,action:string,text:string,evidence:string)=>({role,action,mealId:null,text,choices:[],evidence});
+  const draft=(extra:any)=>({scope:'meal',intent:'relay',task:{id:null,date:null,occasion:null},answerTo:null,answerSource:null,supersedes:[],observations:[],permissions:[],research:null,messages:[],...extra});
+  const response=(value:any)=>({status:'completed' as const,output:[],durationMs:1,text:JSON.stringify(value)});
+  const review={approved:true,factsApproved:true,actionsApproved:true,messagesApproved:true,sharingApproved:false,issues:[],clarification:null,currentReply:null,recoveryReply:null,rewrites:[]};
+  const runtime=new MealRuntime(f.store,f.roles,()=>azure,f.voice,{householdLed:true,model:async(_c,r)=>r.text?.format?.name==='household_review'?response(review):response(draft({messages:[msg('owner','reply','I will ask.','ask when the cook will arrive'),msg('cook','ask_cook','Aap kab aayenge?','ask when the cook will arrive')]}))});runtime.debounceMs=0;
+  const input=await f.receive('Please ask when the cook will arrive','owner');await runtime.handle(input);f.delivery.sessionOnly=true;f.delivery.reviewSpeech=async()=>false;await f.delivery.drain();
+  const q=recordsOf(stateOf(f.store,'home:initial'),'question')[0];assert.ok(q);assert.ok(f.store.events.some(e=>e.kind==='coordination_send_result'&&e.key===`${q.outgoingId}:text`&&e.status==='accepted'));const originalWindow=windowFor(f.store,f.roles,'home:initial',input.key!)!.id;
+  await f.store.close();const reopened=await PostgresStore.open(f.connection);f.stores.push(reopened);
+  const roles=new ParticipantRoles(reopened,()=>f.config,()=>f.roles.now()+3*60*60*1000);
+  let inspectedContext:any;
+  const resumed=new MealRuntime(reopened,roles,()=>azure,f.voice,{householdLed:true,model:async(_c,r)=>{
+    if(r.text?.format?.name==='household_review')return response(review);
+    inspectedContext=JSON.parse(String(r.input[0].content));
+    return response(draft({answerTo:q.id,messages:[msg('cook','reply','Theek hai.','six'),msg('owner','return_answer','The cook expects to arrive at six.','six')]}));
+  }});resumed.debounceMs=0;
+  const message={id:'wamid.question-answer',from:'10000000002',type:'text',text:{body:'six'},timestamp:String(roles.now()/1000)};
+  const answer=await reopened.append({kind:'message_received',key:'10001:wamid.question-answer',phoneNumberId:'10001',message,...roles.stamp(message)});await resumed.handle(answer);
+  assert.deepEqual(reopened.events.filter(e=>e.kind==='meal_turn_failure').map(e=>e.reason),[]);
+  assert.notEqual(inspectedContext.currentSession.id,originalWindow);assert.equal(inspectedContext.previousSessionSummary.id,originalWindow);assert.equal(inspectedContext.pendingQuestions[0].id,q.id);
+  const saved=recordsOf(stateOf(reopened,'home:initial'),'question')[0];assert.equal(saved.status,'answered');assert.equal(saved.answerSource,answer.key);assert.ok(saved.returnId);
+  assert.equal(reopened.events.filter(e=>e.kind==='meal_turn_failure').length,0);
+  const reader=databaseClient(f.connection);await reader.connect();try{const state=(await reader.query("SELECT records FROM meal_outcome_state WHERE household_id='home:initial'")).rows[0].records;assert.equal(state[q.id].status,'answered');assert.equal(state[saved.returnId!].role,'owner');}finally{await reader.end();}
+});
+test('developer maintenance preserves PostgreSQL history and draft state through rotation, restart and restore',enabled,async t=>{
+  const f=await coordinationFixture(t),home='home:trial:second';
+  await new TrialHouseholds(f.store,f.roles).createMeal({home,owner:'10000000003',cook:'10000000002',shareCook:true,cookIsTest:true});
+  const source=await f.receive('A dish without a meal time','owner');await f.store.append({kind:'reply_complete',key:source.key});
+  const before=stateOf(f.store,'home:initial'),ws=new MealWorkspace(before,sourceFrom(source,'A dish without a meal time'));
+  ws.put({id:'planning:test',kind:'planning_draft',version:0,source:'',updatedAt:'',binding:f.roles.active('owner')!.bindingKey,role:'owner',day:new Date().toISOString().slice(0,10),sources:[source.key!],status:'active'});
+  await commitMeal(f.store,before,[...ws.changed.values()],'planning-fixture');const saved=stateOf(f.store,'home:initial');
+  const reader=databaseClient(f.connection);await reader.connect();
+  const originalMessages=(await reader.query('SELECT * FROM messages ORDER BY id')).rows;
+  const spec={approvalId:'database-rotation',home:'home:initial',ownerBinding:f.roles.active('owner')!.bindingKey,expectedOwner:'10000000001',replacementOwner:'10000000004'};
+  await applyOwnerMaintenance(f.store,f.roles,spec,true);
+  assert.deepEqual(stateOf(f.store,'home:initial'),saved);assert.deepEqual((await reader.query('SELECT * FROM messages ORDER BY id')).rows,originalMessages);
+  assert.equal((await reader.query('SELECT count(*)::int n FROM household_memberships WHERE active')).rows[0].n,2);
+  assert.equal((await reader.query("SELECT p.channel_identity FROM household_memberships m JOIN participants p ON p.id=m.participant_id WHERE m.active AND m.role='owner'")).rows[0].channel_identity,'10000000004');
+  const events=f.store.events.length;await assert.rejects(f.store.append({kind:'owner_maintenance',key:'forged-stale',householdId:'home:initial',ownerBinding:spec.ownerBinding,cookBinding:f.roles.active('cook')!.bindingKey,previousIdentity:'10000000001',identity:'10000000005',changedAt:new Date().toISOString(),configHash:'test'}));assert.equal(f.store.events.length,events);await reader.end();
+  await f.store.close();const reopened=await PostgresStore.open(f.connection);f.stores.push(reopened);const roles=new ParticipantRoles(reopened,()=>f.config);await roles.initialize();assert.equal(roles.active('owner')!.bindingKey,spec.ownerBinding);assert.equal(roles.resolve('10000000001'),undefined);assert.equal(roles.historicalSourceCurrent(reopened.events.find(e=>e.kind==='message_received'&&e.key===source.key)!),true);assert.deepEqual(stateOf(reopened,'home:initial'),saved);
+  const admin=adminClient();await admin.connect();const name=`kitchen_restore_${randomUUID().replaceAll('-','')}`;await admin.query(`CREATE DATABASE ${name} OWNER kitchen_app`);t.after(async()=>{await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);await admin.end();});
+  const target=new URL(f.connection);target.pathname=`/${name}`;const archive=memoryArchive(),manifest=await createCloudBackup(f.connection,dirname(postgresBin('pg_dump')),archive);await verifyCloudBackup(`${manifest.database.object}.json`,target.toString(),dirname(postgresBin('pg_restore')),archive);
+  const restored=await PostgresStore.open(target.toString());f.stores.push(restored);assert.deepEqual(stateOf(restored,'home:initial'),saved);assert.equal(new ParticipantRoles(restored,()=>f.config).active('owner')!.identity,'10000000004');
+});
+test('shared cook enrollment, explicit input routing and original household survive database restart and restore',enabled,async t=>{
+  const f=await coordinationFixture(t),home='home:trial:shared-cook',cook=f.roles.active('cook')!.identity;
+  const before=stateOf(f.store,'home:initial'),priorBinding=f.roles.active('cook')!.bindingKey;
+  await assert.rejects(new TrialHouseholds(f.store,f.roles).createMeal({home,owner:'10000000003',cook,cookIsTest:true}));
+  await new TrialHouseholds(f.store,f.roles).createMeal({home,owner:'10000000003',cook,cookIsTest:true,shareCook:true,label:'Household 2'});
+  assert.equal(f.roles.active('cook')!.bindingKey,priorBinding);assert.deepEqual(stateOf(f.store,'home:initial'),before);
+  assert.equal(f.roles.resolve(cook),undefined);
+  const raw={id:'wamid.shared-pg',from:cook,type:'text',text:{body:'Kitchen update for the selected home'},timestamp:String(f.roles.now()/1000)};
+  let options:{id:string;title:string}[]=[];
+  const router=new HouseholdRouting(f.store,f.roles,async(_c,_to,_text,choices)=>{options=choices;return {status:'accepted',messageId:'wamid.route-pg'};});
+  await router.route(raw);await router.tick();assert.equal(f.store.has('message_received',`10001:${raw.id}`),false);
+  await f.store.close();const reopened=await PostgresStore.open(f.connection);f.stores.push(reopened);
+  const roles=new ParticipantRoles(reopened,()=>f.config,()=>f.roles.now());let repeats=0;
+  const restoredRouter=new HouseholdRouting(reopened,roles,async()=>{repeats++;return {status:'accepted',messageId:'unexpected'};});
+  await restoredRouter.tick();assert.equal(repeats,0);
+  await restoredRouter.route({id:'wamid.choose-pg',from:cook,type:'interactive',timestamp:raw.timestamp,context:{id:'wamid.route-pg'},interactive:{button_reply:{id:options[1].id}}});
+  const input=reopened.events.find(e=>e.kind==='message_received'&&e.key===`10001:${raw.id}`)!;assert.equal(input.householdId,home);assert.equal(roles.isCurrent(input),true);
+  await restoredRouter.route({id:'wamid.choose-again',from:cook,type:'interactive',timestamp:raw.timestamp,context:{id:'wamid.route-pg'},interactive:{button_reply:{id:options[0].id}}});
+  const reader=databaseClient(f.connection);await reader.connect();try{
+    assert.equal((await reader.query('SELECT household_id FROM messages WHERE id=$1',[`in:10001:${raw.id}`])).rows[0].household_id,home);
+    assert.equal((await reader.query("SELECT count(*)::int n FROM household_memberships WHERE role='cook' AND active")).rows[0].n,2);
+  }finally{await reader.end();}
+  const admin=adminClient();await admin.connect();const name=`kitchen_restore_${randomUUID().replaceAll('-','')}`;await admin.query(`CREATE DATABASE ${name} OWNER kitchen_app`);t.after(async()=>{await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);await admin.end();});
+  const target=new URL(f.connection);target.pathname=`/${name}`;const archive=memoryArchive();
+  const manifest=await createCloudBackup(f.connection,dirname(postgresBin('pg_dump')),archive);await verifyCloudBackup(`${manifest.database.object}.json`,target.toString(),dirname(postgresBin('pg_restore')),archive);
+  const restored=await PostgresStore.open(target.toString());f.stores.push(restored);assert.deepEqual(stateOf(restored,'home:initial'),before);
+  const restoredRoles=new ParticipantRoles(restored,()=>f.config,()=>f.roles.now());assert.equal(restoredRoles.readyBindings(cook).length,2);
+  assert.equal(restored.events.filter(e=>e.kind==='message_received'&&e.key===input.key).length,1);
+});
+async function coordinationFixture(t:TestContext){
+  const base=new URL(process.env.PIMI_MEAL_TEST_DB!);assert.equal(base.hostname,'127.0.0.1');assert.notEqual(base.port,'5432');
+  const admin=adminClient();await admin.connect();const name=`kitchen_test_${randomUUID().replaceAll('-','')}`;
+  await admin.query(`CREATE DATABASE ${name} OWNER kitchen_app`);base.pathname=`/${name}`;const connection=base.toString();
+  const root=mkdtempSync(join(tmpdir(),'pimi-coordination-pg-')),stores:PostgresStore[]=[];
+  t.after(async()=>{for(const store of stores)await store.close().catch(()=>{});await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);await admin.end();rmSync(root,{recursive:true,force:true});});
+  await migrateDatabase(connection);const store=await PostgresStore.open(connection);stores.push(store);
+  const config={accessToken:'fixture',appSecret:'fixture',verifyToken:'fixture',phoneNumberId:'10001',wabaId:'10002',graphVersion:'v25.0',allowedSenders:['10000000001']};
+  const now=Math.floor(Date.now()/1000)*1000,roles=new ParticipantRoles(store,()=>config,()=>now);await roles.initialize();await roles.bindCook('10000000002',true);
+  const azure={enabled:true,apiKey:'fixture',endpoint:'https://unit-test.openai.azure.com/openai/v1/',deployment:'fixture'};
+  const voiceConfig={enabled:true,apiKey:'fixture',voiceId:'fixture',voiceName:'fixture',sttModel:'scribe_v2',ttsModel:'eleven_multilingual_v2'};
+  const path=join(root,'silence.ogg');execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i','anullsrc=r=48000:cl=mono','-t','0.1','-c:a','libopus','-f','ogg',path],{stdio:'ignore'});
+  const file=await saveMedia(readFileSync(path),'ogg','audio/ogg',root);let generated=0,uploaded=0,serial=0;
+  const voice=new VoiceReply(store,()=>voiceConfig,()=>config,new AzureReply(store,()=>azure),{download:async()=>file,stt:async()=>({text:'fixture',response:{},httpStatus:200}),tts:async()=>{generated++;return {file,httpStatus:200,requestId:undefined,requestCharacters:10};},encode:async()=>file,upload:async()=>({mediaId:`media-${++uploaded}`,httpStatus:200})});
+  const requests:AgentRequest[]=[];let model:(r:AgentRequest)=>Promise<AgentResult>=async()=>({status:'completed',text:JSON.stringify({scope:'meal',decision:'reply',observations:[],messages:[],requiresReview:false}),output:[],durationMs:1});
+  const runtime=new MealRuntime(store,roles,()=>azure,voice,{audioLanguages:['en','hi'],mediaRoot:root,model:async(_c,r)=>{requests.push(r);if((r.text?.format as any)?.name==='meal_speech_check')return {status:'completed',text:'{"approved":true,"issues":[]}',output:[],durationMs:1};return model(r);}});runtime.debounceMs=0;await runtime.initialize('home:initial');
+  const receive=async(text:string,role='cook')=>{const message={id:`wamid.coordination-${++serial}`,from:role==='owner'?config.allowedSenders[0]:'10000000002',type:'text',text:{body:text},timestamp:String(now/1000)};return store.append({kind:'message_received',key:`10001:${message.id}`,phoneNumberId:'10001',message,...roles.stamp(message)});};
+  const setup=await receive('Synthetic setup','owner');await store.append({kind:'reply_complete',key:setup.key});
+  const before=stateOf(store,'home:initial'),ws=new MealWorkspace(before,sourceFrom(setup,'Synthetic setup'));
+  for(const b of roles.bindings())ws.put({...memberOf(ws.state,b.bindingKey)!,textLanguage:b.role==='owner'?'en':'hinglish',audioLanguage:b.role==='cook'?'hi':null,confirmed:true});ws.put({...profileOf(ws.state)!,timezone:'UTC',timezoneConfirmed:true,communicationConfirmed:true});
+  const day=new Date().toISOString().slice(0,10),a=ws.apply({type:'meal',date:day,occasion:'breakfast'}),b=ws.apply({type:'meal',date:day,occasion:'lunch'});
+  for(const meal of [a,b])ws.apply({type:'readiness',mealId:meal.id,state:'ready',shortages:[]});
+  await commitMeal(store,before,[...ws.changed.values()],'coordination-fixture');
+  const sends:{to:string;part:string;value:string}[]=[];
+  const send=(part:string)=>async(_c:unknown,to:string,value:string)=>{sends.push({to,part,value});return {status:'accepted' as const,messageId:`wamid.sent-${sends.length}`};};
+  const delivery=new MealDelivery(store,roles,voice,{text:send('text'),choices:send('choices'),reaction:send('reaction'),audio:send('audio')});delivery.mediaRoot=root;delivery.reviewSpeech=m=>runtime.checkSpeech(m);
+  return {connection,store,stores,roles,runtime,voice,delivery,receive,sends,requests,root,file,meals:[a.id,b.id],setModel:(fn:typeof model)=>{model=fn;},counts:()=>({generated,uploaded}),config};
+}
+function memoryArchive(media:{storageKey:string;sha256:string;sizeBytes:number;bytes:Buffer}[]=[]):BackupArchive{
+  const files=new Map<string,Buffer>(),manifests=new Map<string,CloudBackupManifest>();
+  return {async putDatabase(object,input){const chunks:Buffer[]=[];for await(const c of input)chunks.push(Buffer.from(c));const bytes=Buffer.concat(chunks);files.set(object,bytes);return {object,generation:'1',sizeBytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};},async readDatabase(entry){return Readable.from([files.get(entry.object)!]);},async archiveMedia(){return media.map(({bytes,...entry})=>({...entry,generation:'1'}));},async readMedia(entry){return media.find(m=>m.storageKey===entry.storageKey)!.bytes;},async putManifest(name,m){manifests.set(name,m);},async getManifest(name){return manifests.get(name)!;},async latestManifest(){return [...manifests.values()].at(-1);}};
+}
+test('household-led sessions persist through PostgreSQL restart and reject forged permission sources',enabled,async t=>{
+  const f=await coordinationFixture(t),azure={enabled:true,apiKey:'fixture',endpoint:'https://unit-test.openai.azure.com/openai/v1/',deployment:'fixture'};
+  const source='Plan dinner for four people today',day=new Date().toISOString().slice(0,10);
+  const runtime=new MealRuntime(f.store,f.roles,()=>azure,f.voice,{householdLed:true,model:async()=>({status:'completed',output:[],durationMs:1,text:JSON.stringify({scope:'meal',intent:'plan',task:{id:null,date:day,occasion:'dinner'},answerTo:null,answerSource:null,supersedes:[],observations:[{type:'meal',date:day,occasion:'dinner',evidence:'dinner'},{type:'headcount',mealId:`meal:${day}:dinner`,count:4,evidence:'four people'}],permissions:[],research:null,messages:[{role:'owner',action:'reply',mealId:null,text:'What would you like to make?',choices:[],evidence:'dinner'}]})})});runtime.debounceMs=0;
+  const input=await f.receive(source,'owner');await runtime.handle(input);const session=recordsOf(stateOf(f.store,'home:initial'),'session')[0];assert.ok(session);assert.ok(session.sources.includes(input.key!));
+  const before=stateOf(f.store,'home:initial');await f.store.close();const reopened=await PostgresStore.open(f.connection);f.stores.push(reopened);assert.deepEqual(stateOf(reopened,'home:initial'),before);
+  await assert.rejects(()=>reopened.append({kind:'meal_commit',key:'forged-session',householdId:'home:initial',expectedRevision:before.revision,revision:before.revision+1,records:[{...session,version:session.version+1,permissions:[{action:'start_cooking',source:'foreign-input',binding:session.ownerBinding,mealId:null}]}],consumedKeys:[]}),/Database operation failed|permission/);
+  assert.equal(stateOf(reopened,'home:initial').revision,before.revision);
+});
+test('two necessary voice replies to one cook input retain independent artifacts in actual PostgreSQL',enabled,async t=>{
+  const f=await coordinationFixture(t);
+  f.setModel(async()=>({status:'completed',output:[],durationMs:1,text:JSON.stringify({scope:'meal',decision:'reply',observations:[],messages:f.meals.map((mealId,index)=>({role:'cook',mealId,topic:'answer',text:`Meal ${index+1}. ${'Ingredient detail. '.repeat(120)}`,speech:index?'दोपहर का खाना बना दीजिए।':'नाश्ता बना दीजिए।',choices:[],reaction:null,contactClaims:[]})),requiresReview:false})}));
+  const input=await f.receive('Please explain both meals in detail.');await f.runtime.handle(input);await f.delivery.drain();
+  assert.equal(f.sends.filter(s=>s.part==='text').length,2);assert.equal(f.sends.filter(s=>s.part==='audio').length,2);
+  assert.deepEqual(f.counts(),{generated:2,uploaded:2});assert.equal(f.store.events.filter(e=>e.kind==='meal_audio_failed').length,0);
+  const reader=databaseClient(f.connection);await reader.connect();try{const rows=(await reader.query("SELECT source_key,source_message_id FROM message_artifacts WHERE kind='outgoing_audio'")).rows;assert.equal(rows.length,2);assert.equal(new Set(rows.map(r=>r.source_key)).size,2);assert.ok(rows.every(r=>r.source_message_id===`in:${input.key}`));}finally{await reader.end();}
+  await f.store.close();const reopened=await PostgresStore.open(f.connection);f.stores.push(reopened);const roles=new ParticipantRoles(reopened,()=>f.config);let duplicated=0;const send=async()=>{duplicated++;return {status:'accepted' as const,messageId:'unexpected'};};
+  await new MealDelivery(reopened,roles,f.voice,{text:send,choices:send,reaction:send,audio:send}).drain();assert.equal(duplicated,0);
+  const admin=adminClient();await admin.connect();const name=`kitchen_restore_${randomUUID().replaceAll('-','')}`;await admin.query(`CREATE DATABASE ${name} OWNER kitchen_app`);t.after(async()=>{await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);await admin.end();});
+  const target=new URL(f.connection);target.pathname=`/${name}`;const archive=memoryArchive([{...f.file,bytes:readFileSync(join(f.root,f.file.storageKey))}]);
+  const manifest=await createCloudBackup(f.connection,dirname(postgresBin('pg_dump')),archive),verified=await verifyCloudBackup(`${manifest.database.object}.json`,target.toString(),dirname(postgresBin('pg_restore')),archive);assert.equal(verified.mediaFiles,1);assert.equal(verified.tableCounts.message_artifacts,2);
+  const restored=await PostgresStore.open(target.toString());f.stores.push(restored);assert.deepEqual(stateOf(restored,'home:initial'),stateOf(reopened,'home:initial'));assert.equal(restored.events.filter(e=>e.kind==='artifact_saved'&&e.artifactKind==='outgoing_audio').length,2);
+});
+test('actual PostgreSQL owner-cook flow shares reviewed intent and receipts with one combined voice reply',enabled,async t=>{
+  const f=await coordinationFixture(t);let phase='owner',packet:any;
+  f.setModel(async r=>{
+    if((r.text?.format as any)?.name==='meal_check')return {status:'completed',output:[],durationMs:1,text:JSON.stringify({approved:true,factsApproved:true,recipeChangesApproved:false,coordinationApproved:true,issues:[],rewrites:[]})};
+    const question={kind:'question',topic:'meal_plan',summary:'Asked what to prepare for breakfast and lunch.',mealIds:f.meals};
+    const record=phase==='owner'?{kind:'report',topic:'ingredients',summary:'Confirmed five people and ingredients available for both meals.',mealIds:f.meals}:phase==='cook'?question:null;
+    if(phase==='status')packet=JSON.parse(String(r.input[0].content));
+    return {status:'completed',output:[],durationMs:1,text:JSON.stringify({scope:phase==='status'?'status':'meal',decision:'reply',observations:phase==='owner'?f.meals.flatMap(mealId=>[{type:'headcount',mealId,count:5},{type:'readiness',mealId,state:'ready',shortages:[]}]):[],interaction:record,messages:phase==='cook'?f.meals.map((mealId,index)=>({role:'cook',mealId,mealIds:[],topic:'answer',text:index?'Lunch mein soup bana dijiye.':'Breakfast mein porridge bana dijiye.',speech:index?'दोपहर में सूप बना दीजिए।':'नाश्ते में दलिया बना दीजिए।',choices:[],reaction:null,contactClaims:[]})):[{role:'owner',mealId:null,mealIds:[],topic:'answer',text:phase==='owner'?'Both meals are for five, with ingredients ready.':'The cook asked about both meals; the written reply was read and the voice note was played.',speech:'',choices:[],reaction:null,contactClaims:[]}],requiresReview:false})};
+  });
+  await f.runtime.handle(await f.receive('Both meals are for five and ingredients are available.','owner'));await f.delivery.drain();
+  phase='cook';const input=await f.receive('What should I prepare? PRIVATE_ASIDE');await f.runtime.handle(input);await f.delivery.drain();
+  const cookReplies=recordsOf(stateOf(f.store,'home:initial'),'outgoing').filter(o=>o.role==='cook');assert.equal(cookReplies.length,1);assert.equal(cookReplies[0].mealVersions?.length,2);assert.deepEqual(f.counts(),{generated:1,uploaded:1});
+  for(const part of ['text','audio']){const result=f.store.events.find(e=>e.kind==='coordination_send_result'&&e.key===`${cookReplies[0].id}:${part}`)!;await f.store.append({kind:'message_status',key:`receipt:${part}`,phoneNumberId:'10001',status:{id:result.messageId,status:part==='text'?'read':'played'}});}
+  phase='status';await f.runtime.handle(await f.receive('Did the cook ask about breakfast and lunch?','owner'));await f.delivery.drain();
+  const interaction=packet.coordination.interactions.find((i:any)=>i.actor==='cook');assert.equal(interaction.kind,'question');assert.match(interaction.summary,/breakfast and lunch/);assert.deepEqual(interaction.mealIds,f.meals);assert.ok(interaction.responses[0].parts.find((p:any)=>p.part==='text').receipts.includes('read'));assert.ok(interaction.responses[0].parts.find((p:any)=>p.part==='audio').receipts.includes('played'));assert.ok(!JSON.stringify(packet).includes('PRIVATE_ASIDE'));
+  assert.equal(f.sends.filter(s=>s.to==='10000000002'&&s.part==='text').length,1);assert.equal(f.sends.filter(s=>s.to==='10000000002'&&s.part==='audio').length,1);
+  for(const id of f.meals){const meal=stateOf(f.store,'home:initial').records[id] as any;assert.equal(meal.headcount,5);assert.equal(meal.readiness,'ready');assert.equal(meal.cooking,'unknown');}
+  const before=stateOf(f.store,'home:initial'),receipt={version:1,sourceKey:input.key,binding:f.roles.active('owner')!.bindingKey,actor:'owner',at:input.at,kind:'question',topic:'meal_plan',summary:'Forged actor',mealIds:f.meals};
+  await assert.rejects(f.store.append({kind:'meal_commit',key:'forged-shared-actor',householdId:'home:initial',expectedRevision:before.revision,revision:before.revision+1,records:[],consumedKeys:[input.key],coordination:receipt}));assert.deepEqual(stateOf(f.store,'home:initial'),before);
+  await f.store.close();const reopened=await PostgresStore.open(f.connection);f.stores.push(reopened);const roles=new ParticipantRoles(reopened,()=>f.config);assert.equal(coordinationContext(reopened,stateOf(reopened,'home:initial'),roles,roles.active('owner')!.bindingKey).interactions.filter(i=>i.actor==='cook').length,1);
+});
+test('actual PostgreSQL retains text success and the audio failure stage without retrying paid speech',enabled,async t=>{
+  const f=await coordinationFixture(t);let uploads=0;f.voice.adapters.upload=async()=>{uploads++;throw new VoiceError('fixture_upload_rejected',403);};
+  f.setModel(async()=>({status:'completed',output:[],durationMs:1,text:JSON.stringify({scope:'meal',decision:'reply',observations:[],interaction:null,messages:[{role:'cook',mealId:f.meals[0],mealIds:f.meals,topic:'answer',text:'Breakfast aur lunch ke plans ye hain.',speech:'नाश्ते और दोपहर के खाने की जानकारी।',choices:[],reaction:null,contactClaims:[]}],requiresReview:false})}));
+  await f.runtime.handle(await f.receive('Tell me both meal plans.'));await f.delivery.drain();await f.delivery.drain();assert.equal(uploads,1);assert.equal(f.counts().generated,1);assert.equal(f.sends.filter(s=>s.part==='text').length,1);assert.equal(f.sends.filter(s=>s.part==='audio').length,0);
+  const failure=f.store.events.find(e=>e.kind==='meal_audio_failed')!;assert.equal(failure.stage,'upload');assert.equal(failure.reason,'fixture_upload_rejected');
+  const reader=databaseClient(f.connection);await reader.connect();try{assert.equal((await reader.query("SELECT count(*)::int n FROM message_artifacts WHERE kind='outgoing_audio'")).rows[0].n,1);assert.equal((await reader.query("SELECT count(*)::int n FROM voice_stages WHERE stage='tts'")).rows[0].n,1);}finally{await reader.end();}
+});
+test('new meal projection, additional owners, actual outbox and complete backup restore survive PostgreSQL restart',enabled,async t=>{
+  const base=new URL(process.env.PIMI_MEAL_TEST_DB!);assert.equal(base.hostname,'127.0.0.1');assert.notEqual(base.port,'5432');
+  const admin=adminClient();await admin.connect();const name=`kitchen_test_${randomUUID().replaceAll('-','')}`,restoredName=`kitchen_restore_${randomUUID().replaceAll('-','')}`;
+  await admin.query(`CREATE DATABASE ${name} OWNER kitchen_app`);await admin.query(`CREATE DATABASE ${restoredName} OWNER kitchen_app`);
+  base.pathname=`/${name}`;const connection=base.toString(),restored=new URL(connection);restored.pathname=`/${restoredName}`;
+  const stores:PostgresStore[]=[];let closeReader=async()=>{};t.after(async()=>{await closeReader();for(const store of stores)await store.close().catch(()=>{});await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);await admin.query(`DROP DATABASE ${restoredName} WITH (FORCE)`);await admin.end();});
+  await migrateDatabase(connection);const store=await PostgresStore.open(connection);stores.push(store);const config={accessToken:'fixture',appSecret:'fixture',verifyToken:'fixture',phoneNumberId:'10001',wabaId:'10002',graphVersion:'v25.0',allowedSenders:['10000000001']};
+  const roles=new ParticipantRoles(store,()=>config);await roles.initialize();await roles.bindCook('10000000002',true);
+  const azure={enabled:true,apiKey:'fixture',endpoint:'https://unit-test.openai.azure.com/openai/v1/',deployment:'fixture'};
+  const voice=new VoiceReply(store,()=>({enabled:false,apiKey:'',voiceId:'',voiceName:'',sttModel:'scribe_v2',ttsModel:'eleven_multilingual_v2'}),()=>config,new AzureReply(store,()=>azure));
+  let transient=false;const model=async()=>transient?{status:'failed' as const,httpStatus:503,output:[],text:'',durationMs:1}:{status:'completed' as const,output:[],text:JSON.stringify({scope:'meal',decision:'reply',observations:[],messages:[{role:'owner',mealId:null,topic:'answer',text:'I can help arrange dinner.',speech:'',choices:[],reaction:null,contactClaims:[]}],requiresReview:false}),durationMs:1};
+  const runtime=new MealRuntime(store,roles,()=>azure,voice,{model});await runtime.initialize('home:initial');
+  const raw={id:'wamid.pgmeal',from:config.allowedSenders[0],type:'text',text:{body:'Dinner please'},timestamp:String(Math.floor(Date.now()/1000))};
+  const event=await store.append({kind:'message_received',key:'10001:wamid.pgmeal',phoneNumberId:'10001',message:raw,...roles.stamp(raw)});
+  const before=stateOf(store,'home:initial'),ws=new MealWorkspace(before,sourceFrom(event,raw.text.body));for(const b of roles.bindings())ws.put({...memberOf(ws.state,b.bindingKey)!,textLanguage:b.role==='owner'?'en':'hinglish',confirmed:true});ws.put({...profileOf(ws.state)!,communicationConfirmed:true});
+  await commitMeal(store,before,[...ws.changed.values()],'configured');
+  await runtime.handle(event);let sent=0;const sender=async()=>({status:'accepted' as const,messageId:`wamid.out${++sent}`});const delivery=new MealDelivery(store,roles,voice,{text:sender,choices:sender,reaction:sender,audio:sender});await delivery.drain();assert.equal(sent,1);
+  const reader=databaseClient(connection);await reader.connect();closeReader=()=>reader.end();
+  assert.equal((await reader.query('SELECT count(*)::int n FROM schema_migrations')).rows[0].n,13);
+  assert.equal((await reader.query('SELECT count(*)::int n FROM meal_outcome_state')).rows[0].n,1);
+  const n=(await reader.query('SELECT count(*)::int n FROM capture_events')).rows[0].n;
+  await assert.rejects(store.append({kind:'meal_commit',key:'bad-revision',householdId:'home:initial',expectedRevision:0,revision:1,records:[]}));assert.equal((await reader.query('SELECT count(*)::int n FROM capture_events')).rows[0].n,n);
+  const trials=new TrialHouseholds(store,roles);await trials.createMeal({home:'home:trial:extra',owner:'20000000001',cook:'20000000002',cookIsTest:true,additionalOwners:['20000000003']});assert.equal(roles.bindings().filter(b=>b.householdId==='home:trial:extra'&&b.role==='owner').length,2);
+  const sourceBefore=stateOf(store,'home:initial'),sourceWork=new MealWorkspace(sourceBefore,sourceFrom(event,raw.text.body));const sourceJob=stageSource(sourceWork,'inspect','https://example.com/recipe');sourceJob.contextHash=sourceContext(sourceWork.state);await commitMeal(store,sourceBefore,[...sourceWork.changed.values()],'source-queued');
+  let fetches=0;const sources=new MealSources(store,roles,new MealResearch(async url=>{fetches++;return {url,status:200,text:'<title>Recipe</title>Source excerpt.'};}));await sources.drain();await runtime.tick();await delivery.drain();assert.equal(fetches,1);assert.equal(sent,2);
+  const badBefore=stateOf(store,'home:initial');await assert.rejects(store.append({kind:'meal_commit',key:'foreign-source-job',householdId:'home:initial',expectedRevision:badBefore.revision,revision:badBefore.revision+1,records:[{...sourceJob,id:'foreign-source-job',version:1,requestSource:'unowned-source'}]}));assert.deepEqual(stateOf(store,'home:initial'),badBefore);assert.equal((await reader.query("SELECT count(*)::int n FROM capture_events WHERE event_key='foreign-source-job'")).rows[0].n,0);
+  const retryRaw={...raw,id:'wamid.pgretry',text:{body:'Dinner status?'}};const retryEvent=await store.append({kind:'message_received',key:'10001:wamid.pgretry',phoneNumberId:'10001',message:retryRaw,...roles.stamp(retryRaw)});transient=true;await runtime.handle(retryEvent);await delivery.drain();assert.equal(sent,3);
+  const retryCommit=store.events.find(e=>e.kind==='meal_commit'&&e.retry)!;assert.ok(retryCommit);let expected=stateOf(store,'home:initial');await store.close();const reopened=await PostgresStore.open(connection);stores.push(reopened);assert.deepEqual(stateOf(reopened,'home:initial'),expected);
+  const freshRoles=new ParticipantRoles(reopened,()=>config,()=>Date.parse((retryCommit.retry as any).dueAt)+1);transient=false;const resumedRuntime=new MealRuntime(reopened,freshRoles,()=>azure,voice,{model});const freshDelivery=new MealDelivery(reopened,freshRoles,voice,{text:sender,choices:sender,reaction:sender,audio:sender});
+  await resumedRuntime.tick();await freshDelivery.drain();await resumedRuntime.tick();assert.equal(sent,4);assert.equal(reopened.events.find(e=>e.kind==='meal_retry_result'&&e.key===retryCommit.key)?.status,'completed');expected=stateOf(reopened,'home:initial');
+  const sharedBefore=stateOf(reopened,'home:initial'),shared=coordinationReceipt({kind:'request',topic:'meal_plan',summary:'Requested help arranging dinner.',mealIds:[]},sourceFrom(event,raw.text.body),sharedBefore)!;
+  await commitMeal(reopened,sharedBefore,[],'shared-coordination-restore-fixture',[event.key!],null,undefined,shared);expected=stateOf(reopened,'home:initial');
+  const files=new Map<string,Buffer>(),manifests=new Map<string,CloudBackupManifest>();const archive:BackupArchive={
+    async putDatabase(object,input){const chunks:Buffer[]=[];for await(const c of input)chunks.push(Buffer.from(c));const bytes=Buffer.concat(chunks);files.set(object,bytes);return {object,generation:'1',sizeBytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};},
+    async readDatabase(entry){return Readable.from([files.get(entry.object)!]);},async archiveMedia(){return [];},async readMedia(){throw Error('No media in this fixture');},async putManifest(name,m){manifests.set(name,m);},async getManifest(name){return manifests.get(name)!;},async latestManifest(){return [...manifests.values()].at(-1);},
+  };
+  const manifest=await createCloudBackup(connection,dirname(postgresBin('pg_dump')),archive);assert.equal(Object.keys(manifest.tableCounts).length,36);
+  const verified=await verifyCloudBackup(`${manifest.database.object}.json`,restored.toString(),dirname(postgresBin('pg_restore')),archive);assert.equal(verified.verified,true);
+  const restoredStore=await PostgresStore.open(restored.toString());stores.push(restoredStore);assert.deepEqual(stateOf(restoredStore,'home:initial'),expected);
+  const restoredRoles=new ParticipantRoles(restoredStore,()=>config);assert.ok(coordinationContext(restoredStore,stateOf(restoredStore,'home:initial'),restoredRoles,restoredRoles.active('owner')!.bindingKey).interactions.some(i=>i.summary==='Requested help arranging dinner.'));
+  await freshDelivery.drain();assert.equal(sent,4);assert.equal(recordsOf(stateOf(reopened,'home:initial'),'source_job')[0].status,'completed');
+});

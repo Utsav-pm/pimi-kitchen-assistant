@@ -1,0 +1,15 @@
+**
+!Dockerfile
+!.dockerignore
+!package.json
+!package-lock.json
+!tsconfig.json
+!src/
+!src/**
+!migrations/
+!migrations/**
+!test/
+!test/**
+!scripts/
+!scripts/container-tests.ts
+!scripts/internal-certificates.ts

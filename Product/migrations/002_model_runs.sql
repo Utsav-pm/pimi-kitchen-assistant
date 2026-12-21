@@ -1,0 +1,30 @@
+CREATE TABLE model_runs (
+  run_key text PRIMARY KEY,
+  source_message_id text REFERENCES messages(id),
+  purpose text NOT NULL,
+  endpoint text NOT NULL,
+  deployment text NOT NULL,
+  prompt_version text NOT NULL,
+  request_payload jsonb NOT NULL,
+  response_payload jsonb,
+  status text NOT NULL CHECK (status IN ('attempted','completed','failed','unknown','incomplete')),
+  attempt_count integer NOT NULL,
+  started_at timestamptz NOT NULL,
+  completed_at timestamptz,
+  provider_response_id text,
+  returned_model text,
+  output_text text,
+  input_tokens bigint,
+  output_tokens bigint,
+  total_tokens bigint,
+  cached_input_tokens bigint,
+  reasoning_tokens bigint,
+  http_status integer,
+  provider_code text,
+  failure_reason text,
+  duration_ms integer,
+  estimated_cost_usd numeric,
+  pricing_basis text
+);
+CREATE INDEX model_runs_source ON model_runs(source_message_id);
+ALTER TABLE outbound_operations ADD COLUMN model_run_key text REFERENCES model_runs(run_key);

@@ -1,0 +1,36 @@
+{
+  "name": "pimi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "start:background": "node scripts/background.ts server",
+    "tunnel": "node scripts/background.ts tunnel",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "db:setup": "node scripts/database.ts setup",
+    "db:migrate": "node scripts/database.ts migrate",
+    "db:start": "node scripts/database.ts start",
+    "db:import": "node scripts/database.ts import",
+    "db:activate": "node scripts/database.ts activate",
+    "db:verify": "node scripts/verify-storage.ts",
+    "start:local": "node scripts/database.ts start && node scripts/background.ts server",
+    "backup:create": "node scripts/backup.ts create",
+    "backup:verify": "node scripts/backup.ts verify",
+    "test:postgres": "KITCHEN_PG_TEST=1 node --test test/*.test.ts",
+    "test:elevenlabs-live": "KITCHEN_ELEVEN_LIVE=1 node --test test/elevenlabs-live.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.6",
+    "@types/pg": "8.23.1",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "firebase-admin": "14.5.0",
+    "pg": "8.23.0"
+  }
+}
